@@ -64,6 +64,7 @@ class BenchmarkConfig:
     })
     start_ts: str = "2024-01-01 00:00:00"
     end_ts: str = "2024-12-31 00:00:00"
+    transaction_cost_pct: float = 0.0
     history_ts: int = 120
     symbols: List[str] = field(default_factory=lambda: ["BTCUSDT", "ETHUSDT"])
     data_path: str = "datasets/market"
@@ -113,6 +114,7 @@ class BenchmarkConfig:
             start_ts=backtest.get("start_ts", data.get("start_ts", "2024-01-01 00:00:00")),
             end_ts=backtest.get("end_ts", data.get("end_ts", "2024-12-31 00:00:00")),
             history_ts=backtest.get("history_ts", data.get("history_ts", 120)),
+            transaction_cost_pct=backtest.get("transaction_cost_pct", 0.0),
             symbols=backtest.get("symbols", data.get("symbols", ["BTCUSDT", "ETHUSDT"])),
             data_path=backtest.get("data_path", data.get("data_path", "datasets/market")),
             # Execution options
@@ -163,6 +165,7 @@ class BenchmarkConfig:
                 "start_ts": self.start_ts,
                 "end_ts": self.end_ts,
                 "history_ts": self.history_ts,
+                "transaction_cost_pct": self.transaction_cost_pct,
                 "symbols": self.symbols,
                 "data_path": self.data_path,
             },
@@ -191,6 +194,7 @@ class BenchmarkConfig:
                 "start_ts": self.start_ts,
                 "end_ts": self.end_ts,
                 "history_ts": self.history_ts,
+                "transaction_cost_pct": self.transaction_cost_pct,
                 "symbols": sorted(self.symbols),
                 "data_path": self.data_path,
             },
@@ -227,6 +231,7 @@ class BenchmarkConfig:
             start_ts=backtest.get("start_ts", "2024-01-01 00:00:00"),
             end_ts=backtest.get("end_ts", "2024-12-31 00:00:00"),
             history_ts=backtest.get("history_ts", 120),
+            transaction_cost_pct=backtest.get("transaction_cost_pct", 0.0),
             symbols=backtest.get("symbols", ["BTCUSDT", "ETHUSDT"]),
             data_path=backtest.get("data_path", "datasets/market"),
             # Execution options

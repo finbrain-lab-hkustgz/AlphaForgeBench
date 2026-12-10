@@ -60,6 +60,7 @@ class BacktestResult:
     # Error info
     error: Optional[str] = None
     error_type: Optional[str] = None  # "syntax" or "runtime"
+    year_errors: List[str] = field(default_factory=list)
     # Code and query
     strategy_code: Optional[str] = None
     factor_codes: Optional[List[str]] = None
@@ -109,6 +110,7 @@ class BacktestResult:
             # Error info
             "error": self.error,
             "error_type": self.error_type,
+            "year_errors": self.year_errors,
             # Code and query
             "strategy_code": self.strategy_code,
             "factor_codes": self.factor_codes,
@@ -136,6 +138,7 @@ class BacktestConfig:
     ])
     start_ts: str = "2024-01-01 00:00:00"
     end_ts: str = "2024-12-31 00:00:00"
+    transaction_cost_pct: float = 0.0
     history_ts: int = 120
     symbols: List[str] = field(default_factory=lambda: ["BTCUSDT", "ETHUSDT"])
 
@@ -189,7 +192,7 @@ class BacktestRunner:
                     'symbol_metrics', 'yearly_metrics',
                     'metrics_mean', 'metrics_std', 'metrics_median', 'metrics_max', 'metrics_min',
                     'execution_time_ms',
-                    'error', 'error_type',
+                    'error', 'error_type', 'year_errors',
                     'strategy_code', 'factor_codes', 'query_text',
                 }
                 with open(self._cache_file, "r") as f:
@@ -262,7 +265,7 @@ class BacktestRunner:
     def _get_cache_key(self, query_id: str, model: str, sample_id: int) -> str:
         """Generate cache key for a sample."""
         model_safe = model.replace("/", "_")
-        return f"{model_safe}_{query_id}_{sample_id}"
+        return f"target-bars-marked-v1_{self.config.transaction_cost_pct}_{model_safe}_{query_id}_{sample_id}"
 
     # Whitelist of allowed modules for LLM-generated code
     ALLOWED_MODULES = {
@@ -336,7 +339,7 @@ class BacktestRunner:
 
             # Execute factor codes first
             factor_classes = []
-            for code in factor_codes:
+            for factor_index, code in enumerate(factor_codes):
                 try:
                     exec(code, exec_globals)
                     # Find Factor subclasses
@@ -349,7 +352,7 @@ class BacktestRunner:
                             except TypeError:
                                 pass
                 except Exception as e:
-                    logger.debug(f"Factor code execution failed: {e}")
+                    return False, None, [], f"Factor {factor_index} code execution failed: {e}"
 
             # Execute strategy code
             exec(strategy_code, exec_globals)
@@ -422,7 +425,6 @@ class BacktestRunner:
         symbol: str,
         start_ts: Optional[str] = None,
         end_ts: Optional[str] = None,
-        data_start_ts: Optional[str] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """
         Run backtest on a single symbol for a specific time range.
@@ -433,7 +435,6 @@ class BacktestRunner:
             symbol: Symbol to backtest
             start_ts: Trading start timestamp (defaults to config.start_ts)
             end_ts: Trading end timestamp (defaults to config.end_ts)
-            data_start_ts: Data loading start timestamp (defaults to start_ts - history_ts days)
 
         Returns:
             Tuple of (metrics_dict, error_message)
@@ -442,23 +443,16 @@ class BacktestRunner:
         trading_start = start_ts or self.config.start_ts
         trading_end = end_ts or self.config.end_ts
 
-        # 计算数据加载起始时间
-        if data_start_ts:
-            data_start = data_start_ts
-        else:
-            # 默认向前扩展 history_ts 天
-            trading_start_dt = datetime.strptime(trading_start, "%Y-%m-%d %H:%M:%S")
-            data_start_dt = trading_start_dt - timedelta(days=self.config.history_ts)
-            data_start = data_start_dt.strftime("%Y-%m-%d %H:%M:%S")
-
         try:
             from src.environment.trading import TradingEnvironment
 
-            # 使用扩展的数据范围加载数据集
-            dataset = self._get_dataset(symbol, data_start, trading_end)
+            # Load available history; the dataset enforces the warm-up in bars.
+            # The environment filters actions to the requested trading dates.
+            dataset = self._get_dataset(symbol, None, trading_end)
 
             env = TradingEnvironment(
                 dataset=dataset,
+                transaction_cost_pct=self.config.transaction_cost_pct,
                 history_timestamps=self.config.history_ts,
                 step_timestamps=1,
                 start_timestamp=trading_start,
@@ -468,14 +462,11 @@ class BacktestRunner:
             state, _ = env.reset()
             values = [1.0]
             timestamps = []  # 记录时间戳
-            signals = []
-            prev_signal = 0
+            num_trades = 0
 
             while True:
                 # state["data"] 已经是副本（来自 trading.py 的 _get_dataitem），无需再次复制
                 df = state["data"]
-                # 记录当前时间戳
-                timestamps.append(str(df.index[-1]))
 
                 # Calculate factors
                 for factor in factor_instances:
@@ -487,8 +478,8 @@ class BacktestRunner:
                         if hasattr(factor_out, "columns"):
                             for col in factor_out.columns:
                                 df[col] = factor_out[col]
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        raise RuntimeError(f"Factor computation failed: {exc}") from exc
 
                 # Call strategy
                 result = strategy(df)
@@ -498,15 +489,15 @@ class BacktestRunner:
 
                 if isinstance(result, dict):
                     signal = result.get("signal", 0)
-                    position_ratio = result.get("position", 1.0)
+                    position_ratio = result.get("position", 0.0 if signal < 0 else 1.0)
                 else:
                     signal = int(result) if result else 0
-                    position_ratio = 1.0
+                    position_ratio = 0.0 if signal < 0 else 1.0
 
-                signals.append(signal)
-                state, reward, done, truncated, _ = env.step(signal, position_ratio)
-                values.append(values[-1] * (1 + reward))
-                prev_signal = signal
+                state, reward, done, truncated, info = env.step(signal, position_ratio)
+                num_trades += int(info['traded'])
+                timestamps.append(info['timestamp'])
+                values.append(env.value / env.initial_amount)
 
                 if done or truncated:
                     break
@@ -515,10 +506,11 @@ class BacktestRunner:
             returns = np.diff(values) / values[:-1]
 
             # Calculate all metrics
-            metrics = self._calculate_metrics(values, returns, signals)
+            metrics = self._calculate_metrics(values, returns, num_trades, dataset.symbol_info)
             # Save daily values and timestamps for plotting
             metrics['daily_values'] = values.tolist()
             metrics['daily_timestamps'] = timestamps
+            metrics['first_signal_date'] = env.get_timestamp_string(env.timestamp_min_index)
             return metrics, None
 
         except Exception as e:
@@ -528,90 +520,22 @@ class BacktestRunner:
         self,
         values: np.ndarray,
         returns: np.ndarray,
-        signals: List[int]
+        num_trades: int,
+        symbol_info: Dict[str, Any],
     ) -> Dict[str, Any]:
         """Calculate all backtest metrics using TRADING_METRICS."""
+        from src.metric import TRADING_METRICS
+
         metrics = {}
+        for metric_cls in TRADING_METRICS:
+            kwargs = {"level": "1day", "symbol_info": symbol_info}
+            if metric_cls.__name__ in ["SR", "SOR"]:
+                kwargs["risk_free_rate"] = 0.0
+            value = metric_cls(**kwargs)(returns)
+            metrics[metric_cls.__name__.lower()] = float(value) if np.isfinite(value) else None
 
-        # Try to use TRADING_METRICS from src.metric
-        try:
-            from src.metric import TRADING_METRICS
-
-            for metric_cls in TRADING_METRICS:
-                metric_name = metric_cls.__name__
-                try:
-                    if metric_name in ['SR', 'SOR']:
-                        metric_func = metric_cls(
-                            level="1day",
-                            symbol_info={"exchange": "crypto"},
-                            risk_free_rate=0.0
-                        )
-                    else:
-                        metric_func = metric_cls(
-                            level="1day",
-                            symbol_info={"exchange": "crypto"}
-                        )
-
-                    value = metric_func(returns)
-                    if not np.isnan(value) and not np.isinf(value):
-                        metrics[metric_name.lower()] = float(value)
-                    else:
-                        metrics[metric_name.lower()] = None
-                except Exception as e:
-                    logger.debug(f"Failed to calculate {metric_name}: {e}")
-                    metrics[metric_name.lower()] = None
-
-        except ImportError:
-            # Fallback to manual calculation if TRADING_METRICS not available
-            if not BacktestRunner._trading_metrics_warning_shown:
-                logger.warning("TRADING_METRICS not available (missing pandas_market_calendars), using manual calculation")
-                BacktestRunner._trading_metrics_warning_shown = True
-
-        # Manual calculations for metrics not in TRADING_METRICS or as fallback
-        std = np.std(returns) if len(returns) > 0 else 0
-        mean_return = np.mean(returns) if len(returns) > 0 else 0
-
-        # Sharpe ratio (annualized) - fallback if SR not calculated
-        if 'sr' not in metrics or metrics['sr'] is None:
-            sharpe = float(mean_return / std * np.sqrt(252)) if std > 0 else 0.0
-            metrics['sr'] = sharpe
-
-        # Total return (not in TRADING_METRICS)
-        total_return = float((values[-1] / values[0]) - 1) if len(values) > 0 else 0.0
-        metrics['total_return'] = total_return
-
-        # Annual return - fallback if ARR not calculated
-        num_days = len(returns)
-        metrics['num_days'] = num_days  # 保存交易天数用于聚合计算
-        if 'arr' not in metrics or metrics['arr'] is None:
-            annual_return = float((1 + total_return) ** (252 / num_days) - 1) if num_days > 0 else 0.0
-            metrics['arr'] = annual_return
-
-        # Volatility - fallback if VOL not calculated
-        if 'vol' not in metrics or metrics['vol'] is None:
-            volatility = float(std * np.sqrt(252))
-            metrics['vol'] = volatility
-
-        # Max drawdown - fallback if MDD not calculated
-        if 'mdd' not in metrics or metrics['mdd'] is None:
-            peak = np.maximum.accumulate(values)
-            drawdown = (values - peak) / peak
-            max_drawdown = float(np.min(drawdown))
-            metrics['mdd'] = max_drawdown
-
-        # Sortino ratio - fallback if SOR not calculated
-        if 'sor' not in metrics or metrics['sor'] is None:
-            negative_returns = returns[returns < 0]
-            downside_std = np.std(negative_returns) if len(negative_returns) > 0 else 0
-            sortino = float(mean_return / downside_std * np.sqrt(252)) if downside_std > 0 else 0.0
-            metrics['sor'] = sortino
-
-        # Calmar ratio - fallback if CR not calculated
-        if 'cr' not in metrics or metrics['cr'] is None:
-            mdd_val = metrics.get('mdd', 0)
-            arr_val = metrics.get('arr', 0)
-            calmar = float(arr_val / abs(mdd_val)) if mdd_val != 0 else 0.0
-            metrics['cr'] = calmar
+        metrics["total_return"] = float(values[-1] / values[0] - 1)
+        metrics["num_days"] = len(returns)
 
         # Win rate (not in TRADING_METRICS)
         winning_days = np.sum(returns > 0)
@@ -619,9 +543,6 @@ class BacktestRunner:
         win_rate = float(winning_days / total_days) if total_days > 0 else 0.0
         metrics['win_rate'] = win_rate
 
-        # Number of trades (signal changes, not in TRADING_METRICS)
-        signals_arr = np.array(signals)
-        num_trades = int(np.sum(np.diff(signals_arr) != 0)) if len(signals_arr) > 1 else 0
         metrics['num_trades'] = num_trades
 
         # Create backward-compatible field names
@@ -634,18 +555,10 @@ class BacktestRunner:
 
         return metrics
 
-    def _split_years(self) -> List[Tuple[str, str, str, int]]:
-        """Split time range into yearly periods with extended data range.
-
-        Returns:
-            List of (data_start_ts, trading_start_ts, trading_end_ts, year) tuples
-            - data_start_ts: 数据加载起始时间（向前扩展 history_ts 天）
-            - trading_start_ts: 实际交易起始时间
-            - trading_end_ts: 实际交易结束时间
-            - year: 年份
-        """
+    def _split_years(self) -> List[Tuple[str, str, int]]:
+        """Split the trading range into calendar years; warm-up uses all available history."""
         start = datetime.strptime(self.config.start_ts, "%Y-%m-%d %H:%M:%S")
-        end = datetime.strptime(self.config.end_ts, "%Y-%m-%d %H:%M:%S")
+        end = datetime.strptime(self.config.end_ts, "%Y-%m-%d %H:%M:%S") - timedelta(microseconds=1)
 
         periods = []
         current_year = start.year
@@ -657,14 +570,9 @@ class BacktestRunner:
             if current_year == start.year:
                 trading_start = self.config.start_ts
             if current_year == end.year:
-                trading_end = self.config.end_ts
+                trading_end = end.strftime("%Y-%m-%d %H:%M:%S")
 
-            # 计算数据加载起始时间（向前扩展 history_ts 天）
-            trading_start_dt = datetime.strptime(trading_start, "%Y-%m-%d %H:%M:%S")
-            data_start_dt = trading_start_dt - timedelta(days=self.config.history_ts)
-            data_start = data_start_dt.strftime("%Y-%m-%d %H:%M:%S")
-
-            periods.append((data_start, trading_start, trading_end, current_year))
+            periods.append((trading_start, trading_end, current_year))
             current_year += 1
 
         return periods
@@ -870,13 +778,13 @@ class BacktestRunner:
         for symbol in self.config.symbols:
             yearly_results_for_symbol: List[Dict[str, Any]] = []
 
-            for data_start, trading_start, trading_end, year in yearly_periods:
+            for trading_start, trading_end, year in yearly_periods:
                 try:
                     metrics, error = self.run_single_backtest(
-                        strategy, factors, symbol,
+                        strategy.model_copy(deep=True),
+                        [factor.model_copy(deep=True) for factor in factors], symbol,
                         start_ts=trading_start,
                         end_ts=trading_end,
-                        data_start_ts=data_start,
                     )
                     if metrics is not None:
                         metrics['year'] = year
@@ -894,7 +802,7 @@ class BacktestRunner:
 
                 # Use the mean of yearly metrics as the symbol's main metrics
                 symbol_main_metrics = yearly_agg['mean'].copy()
-                symbol_main_metrics['num_trades'] = int(np.mean([
+                symbol_main_metrics['num_trades'] = int(np.sum([
                     r.get('num_trades', 0) for r in yearly_results_for_symbol
                     if r.get('num_trades') is not None
                 ])) if yearly_results_for_symbol else 0
@@ -928,7 +836,8 @@ class BacktestRunner:
                 model=model,
                 sample_id=sample_id,
                 syntax_valid=True,
-                backtest_valid=True,
+                backtest_valid=not errors,
+                year_errors=errors,
                 # Aggregated metrics (average across all symbols)
                 sharpe=final_aggregated.get("sharpe"),
                 total_return=final_aggregated.get("total_return"),
@@ -971,6 +880,7 @@ class BacktestRunner:
                 syntax_valid=True,
                 backtest_valid=False,
                 error=errors[0] if errors else "No valid backtest results",
+                year_errors=errors,
                 error_type="runtime",
                 strategy_code=strategy_code,
                 factor_codes=factor_codes,

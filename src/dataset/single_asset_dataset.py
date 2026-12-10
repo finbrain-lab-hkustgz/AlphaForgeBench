@@ -220,7 +220,7 @@ class SingleAssetDataset(BaseModel):
         df = self.data["df"]
         samples = {}
         
-        for i in range(self.history_timestamps, len(df)):
+        for i in range(self.history_timestamps, len(df) + 1):
             sample_id = len(samples)
             window_df = df.iloc[i - self.history_timestamps: i]
             

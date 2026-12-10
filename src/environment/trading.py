@@ -155,13 +155,8 @@ class TradingEnvironment(gym.Env):
         Returns:
             Closing price (float)
         """
-        timestamp_info = self.timestamp_info[timestamp_index]
-        start_timestamp = timestamp_info["start_timestamp"]
-        end_timestamp = timestamp_info["end_timestamp"]
-        
-        df = self._get_dataitem(self.df, start_timestamp, end_timestamp)
-        # Return the closing price of the last row
-        return float(df.iloc[-1]["close"])
+        index = self.dataset.metadata['items'][timestamp_index]['window_info']['end_index']
+        return float(self.df['close'].iloc[index])
 
     def get_data(self) -> DataFrame:
         """
@@ -225,16 +220,9 @@ class TradingEnvironment(gym.Env):
                 - timestamp: Formatted timestamp string
                 - data: Combined DataFrame (price + features) for the current window
         """
-        timestamp_info = self.timestamp_info[timestamp_index]
-        start_timestamp = timestamp_info['start_timestamp']
-        end_timestamp = timestamp_info['end_timestamp']
-
-        df = self._get_dataitem(self.df, start_timestamp, end_timestamp)
-
-        return dict(
-            timestamp=end_timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-            data=df
-        )
+        item = self.dataset.metadata['items'][timestamp_index]['window_info']
+        df = self.df.iloc[item['start_index']:item['end_index'] + 1].copy()
+        return dict(timestamp=self.timestamp_info[timestamp_index]['end_timestamp'].strftime("%Y-%m-%d %H:%M:%S"), data=df)
 
     def eval_buy_position(self,
                           cash: float,
@@ -380,6 +368,24 @@ class TradingEnvironment(gym.Env):
 
         return self.state, info
 
+    def rebalance(self, target: float):
+        """Trade to a target equity weight, including transaction costs."""
+        target = float(target)
+        if not np.isfinite(target) or not 0 <= target <= 1:
+            raise ValueError(f"Target position must be in [0, 1], got {target}")
+        equity = self.cash + self.position * self.price
+        difference = target * equity - self.position * self.price
+        if difference > 0:
+            shares = difference / (self.price * (1 + target * self.transaction_cost_pct))
+            available = self.eval_buy_position(cash=self.cash, price=self.price)
+            amount = shares / available if available > 0 else 0.0
+            return self.buy(self.cash, self.position, self.price, amount)
+        if difference < 0:
+            shares = -difference / (self.price * (1 - target * self.transaction_cost_pct))
+            amount = shares / self.position if self.position > 0 else 0.0
+            return self.sell(self.cash, self.position, self.price, amount)
+        return self.hold(self.cash, self.position, self.price)
+
     def step(self, action: Any, position_ratio: float = 1.0):
         """
         Execute one step in the environment.
@@ -388,84 +394,47 @@ class TradingEnvironment(gym.Env):
             action: Action to take. Can be:
                 - int: -1 (SELL), 0 (HOLD), 1 (BUY)
                 - np.ndarray: Array containing action index
-            position_ratio: Ratio of position to use (0.0 to 1.0), default 1.0 for full position
+            position_ratio: Target equity weight for nonzero signals; zero signal holds.
         
         Returns:
             Tuple of (state, reward, done, truncated, info)
         """
+        if self.done or self.timestamp_index >= self.timestamp_max_index:
+            raise RuntimeError("No next bar available for this trading step")
         if isinstance(action, np.ndarray):
-            action = int(action.item())
-        elif isinstance(action, int):
-            action = int(action)
+            action = action.item()
+        if not isinstance(action, (int, np.integer)) or action not in (-1, 0, 1):
+            raise ValueError(f"Signal must be -1, 0 or 1, got {action!r}")
+        previous_value = self.value
+        previous_position = self.position
+        trade_timestamp = self.timestamp_string
+        if action != 0:
+            res_info = self.rebalance(position_ratio)
         else:
-            # If action is not recognized, default to HOLD
-            action = 0
-        
-        # logger.info(f"| 📊 Environment.step: action={action}, position_ratio={position_ratio}, cash={self.cash}, price={self.price}, current_position={self.position}")
-
-        if action > 0:
-            res_info = self.buy(cash=self.cash,
-                                position=self.position,
-                                price=self.price,
-                                amount=position_ratio)
-        elif action < 0:
-            res_info = self.sell(cash=self.cash,
-                                 position=self.position,
-                                 price=self.price,
-                                 amount=abs(position_ratio))
-        else:
-            res_info = self.hold(cash=self.cash,
-                                 position=self.position,
-                                 price=self.price,
-                                 amount=action)
-
+            res_info = self.hold(self.cash, self.position, self.price)
         self.cash = res_info['cash']
         self.position = res_info['position']
-        self.value = res_info['value']
         self.action = res_info['action']
         self.action_label = res_info['action_label']
+        filled_quantity = self.position - previous_position
 
-        ret = (self.value - self.pre_value) / (self.pre_value + 1e-6)
-
-        self.ret = ret
-        self.discount *= 0.99
-        self.total_return += self.discount * ret
-        self.total_profit = (self.value - self.initial_amount) / self.initial_amount * 100
-
-        # next timestamp
-        self.timestamp_index = self.timestamp_index + 1
-        if self.timestamp_index < self.timestamp_max_index:
-            self.done = False
-            self.truncted = False
-        else:
-            self.done = True
-            self.truncted = True
-
-        self.timestamp_string = self.get_timestamp_string(timestamp_index=self.timestamp_index)
-        self.price = self.get_price(timestamp_index=self.timestamp_index)
-
-        # after update record, get the state
-        self.state = self.get_state(timestamp_index=self.timestamp_index)
-
-        reward = ret
-
-        info = dict(
-            timestamp=self.timestamp_string,
-            ret=self.ret,
-            price=self.price,
-            cash=self.cash,
-            position=self.position,
-            discount=self.discount,
-            pre_value=self.pre_value,
-            value=self.value,
-            total_profit=self.total_profit,
-            total_return=self.total_return,
-            action=self.action,
-            action_label=self.action_label,
-            done=self.done,
-        )
-
-        # update the pre_value
+        self.timestamp_index += 1
+        self.timestamp_string = self.get_timestamp_string(self.timestamp_index)
+        self.price = self.get_price(self.timestamp_index)
+        self.value = self.get_value(self.cash, self.position, self.price)
+        self.ret = self.value / previous_value - 1.0
         self.pre_value = self.value
-
-        return self.state, reward, self.done, self.truncted, info
+        self.discount *= 0.99
+        self.total_return += self.discount * self.ret
+        self.total_profit = (self.value / self.initial_amount - 1) * 100
+        self.done = self.timestamp_index == self.timestamp_max_index
+        self.truncted = False
+        self.state = self.get_state(self.timestamp_index)
+        info = dict(timestamp=self.timestamp_string, trade_timestamp=trade_timestamp,
+                    ret=self.ret, price=self.price, cash=self.cash, position=self.position,
+                    discount=self.discount, pre_value=previous_value,
+                    total_profit=self.total_profit, total_return=self.total_return,
+                    value=self.value, action=self.action, action_label=self.action_label,
+                    filled_quantity=filled_quantity, traded=abs(filled_quantity) > 1e-10,
+                    done=self.done)
+        return self.state, self.ret, self.done, self.truncted, info

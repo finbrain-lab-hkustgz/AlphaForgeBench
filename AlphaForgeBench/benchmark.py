@@ -286,6 +286,7 @@ class LLMBenchmark:
             start_ts=self.config.start_ts,
             end_ts=self.config.end_ts,
             history_ts=self.config.history_ts,
+            transaction_cost_pct=self.config.transaction_cost_pct,
             symbols=self.config.symbols,
         )
         self.runner = BacktestRunner(backtest_config)

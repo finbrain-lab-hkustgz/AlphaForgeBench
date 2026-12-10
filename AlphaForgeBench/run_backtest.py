@@ -378,6 +378,7 @@ def run_backtest(args: argparse.Namespace) -> None:
         start_ts=config["backtest"]["start_ts"],
         end_ts=config["backtest"]["end_ts"],
         history_ts=config["backtest"]["history_ts"],
+        transaction_cost_pct=config["backtest"].get("transaction_cost_pct", 0.0),
         symbols=symbols,
         data_path=config["backtest"]["data_path"],
     )
@@ -711,6 +712,7 @@ def run_backtest_watch(args: argparse.Namespace) -> None:
         start_ts=config["backtest"]["start_ts"],
         end_ts=config["backtest"]["end_ts"],
         history_ts=config["backtest"]["history_ts"],
+        transaction_cost_pct=config["backtest"].get("transaction_cost_pct", 0.0),
         symbols=symbols,
         data_path=config["backtest"]["data_path"],
     )

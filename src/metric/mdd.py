@@ -38,7 +38,7 @@ class MDD(Metric):
         # process nan and inf
         ret = clean_invalid_values(ret)
 
-        cumulative_returns = np.cumprod(1 + ret)
+        cumulative_returns = np.r_[1.0, np.cumprod(1 + ret)]
         peak = np.maximum.accumulate(cumulative_returns)
         drawdown = (peak - cumulative_returns) / (peak + 1e-12)
 

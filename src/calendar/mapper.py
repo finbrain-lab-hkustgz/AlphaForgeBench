@@ -12,6 +12,7 @@ class CodeMapper():
     US_CODE_MAPS = {
         "New York Stock Exchange": "NYSE",
         "NASDAQ Global Select": "NASDAQ",
+        "NASDAQ": "NASDAQ",
     }
 
     CHINA_CODE_MAPS = {
